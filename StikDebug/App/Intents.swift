@@ -152,54 +152,14 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
             return .result(value: "Select an app to enable JIT for.")
         }
 
-        await ensureTunnel()
-
-        var scriptData: Data? = nil
-        var scriptName: String? = nil
-        if let preferred = ScriptStore.preferredScript(for: bundleID) {
-            scriptData = preferred.data
-            scriptName = preferred.name
-        }
-
-        var callback: DebugAppCallback? = nil
-        if ProcessInfo.processInfo.hasTXM, let sd = scriptData {
-            let name = scriptName ?? bundleID
-            callback = { pid, debugProxyHandle, remoteServerHandle, semaphore in
-                let model = RunJSViewModel(
-                    pid: Int(pid),
-                    debugProxy: debugProxyHandle,
-                    remoteServer: remoteServerHandle,
-                    semaphore: semaphore
-                )
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(
-                        name: .intentJSScriptReady,
-                        object: nil,
-                        userInfo: ["model": model, "scriptData": sd, "scriptName": name]
-                    )
-                }
-                do { try model.runScript(data: sd, name: name) }
-                catch {
-                    semaphore.signal()
-                    LogManager.shared.addErrorLog("Script error: \(error.localizedDescription)")
-                }
-            }
-        }
-
-        let logger: LogFunc = { message in
-            if let message { LogManager.shared.addInfoLog(message) }
-        }
-
         let target = app?.displayName ?? bundleID
-        let success = JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
-
-        if success {
-            LogManager.shared.addInfoLog("JIT enabled for \(target) via Shortcut")
-            return .result(value: "Successfully enabled JIT for \(target).")
-        } else {
-            LogManager.shared.addErrorLog("Failed to enable JIT for \(target) via Shortcut")
-            return .result(value: "Failed to enable JIT for \(target).")
-        }
+        let result = await Task.detached(priority: .userInitiated) {
+            JITExecution.run(bundleID: bundleID, usesBackgroundRuntime: KeepAliveLiveActivity.isStandalone) { model in
+                NotificationCenter.default.post(name: .intentJSScriptReady, object: nil, userInfo: ["model": model])
+            }
+        }.value
+        let detail = result.error.map { "\n\($0.localizedDescription)" } ?? ""
+        return .result(value: "\(result.work.title) · \(target)\(detail)")
     }
 }
 
@@ -297,9 +257,11 @@ struct StikDebugShortcuts: AppShortcutsProvider {
 // MARK: - Shared Tunnel Helper
 
 func ensureTunnel() async {
-    await MainActor.run {
-        markTunnelDisconnected()
+    let isConnecting = await MainActor.run {
         startTunnelInBackground(showErrorUI: false)
+        return TunnelManager.shared.isStarting
     }
-    try? await Task.sleep(nanoseconds: 1_000_000_000)
+    if isConnecting {
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+    }
 }

@@ -9,7 +9,6 @@ import UIKit
 private enum SettingsLinks {
     static let githubStars = URL(string: "https://github.com/Xarber/StikDebug27/stargazers")!
     static let pairingFileGuide = URL(string: "https://github.com/Xarber/StikDebug27/blob/main/PAIRING.md")!
-    static let localDevVPN = URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!
     static let discord = URL(string: "https://discord.gg/qahjXNTDwS")!
 }
 
@@ -17,10 +16,9 @@ struct SettingsView: View {
     @StateObject private var onDevicePairing = OnDevicePairingService.shared
     @AppStorage(UserDefaults.Keys.txmOverride) private var overrideTXMDetection = false
     @AppStorage(UserDefaults.Keys.confirmExternalJITRequests) private var confirmExternalJITRequests = true
-    @AppStorage("keepAliveAudio") private var keepAliveAudio = true
-    @AppStorage("keepAliveLocation") private var keepAliveLocation = true
+    @AppStorage(UserDefaults.Keys.keepAliveMethod) private var keepAliveMethod = KeepAliveMethod.defaultMethod
     @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
-    @AppStorage("TunnelRemotePairingPort") private var remotePairingPortOverride = ""
+    @AppStorage(UserDefaults.Keys.remotePairingPort) private var remotePairingPortOverride = ""
     @AppStorage(UserDefaults.Keys.mallocDebug) private var mallocDebug = false
 
     private enum ConnectionField: Hashable {
@@ -33,6 +31,7 @@ struct SettingsView: View {
     @State private var remotePairingPortInput = ""
     @State private var automaticPortPlaceholder = "Discovering…"
     @State private var isShowingPairingFilePicker = false
+    @State private var isShowingLoopbackVPNSetup = false
     @State private var isImportingFile = false
     @State private var pairingImportMessage: (text: String, isError: Bool)?
     @State private var showDDIConfirmation = false
@@ -104,28 +103,35 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(isOn: $keepAliveAudio) {
+                    Picker("Background Keep-Alive", selection: Binding(
+                        get: { keepAliveMethod },
+                        set: KeepAliveMethod.select
+                    )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Silent Audio")
-                            Text("Plays inaudible audio so iOS keeps the app running.")
+                            Text("Uses silent audio to keep work running when you leave StikDebug.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onChange(of: keepAliveAudio) { _, enabled in
-                        handleAudioKeepAliveChange(enabled)
-                    }
+                        .tag(KeepAliveMethod.silentAudio)
 
-                    Toggle(isOn: $keepAliveLocation) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Background Location")
-                            Text("Uses low-accuracy location to stay alive when an activity needs it.")
+                            Text("Uses low-accuracy location updates to keep work running when you leave StikDebug.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onChange(of: keepAliveLocation) { _, enabled in
-                        handleLocationKeepAliveChange(enabled)
-                    }
+                        .tag(KeepAliveMethod.backgroundLocation)
 
+                        if KeepAliveLiveActivity.isAvailable {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Live Activities")
+                                Text("Uses silent audio and shows progress on the Lock Screen and Dynamic Island when you leave StikDebug.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .tag(KeepAliveMethod.liveActivities)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 } header: {
                     Text("Background Keep-Alive")
                 }
@@ -201,8 +207,10 @@ struct SettingsView: View {
                     Link(destination: SettingsLinks.pairingFileGuide) {
                         Label("Pairing File Guide", systemImage: "questionmark.circle")
                     }
-                    Button(action: connectLocalDevVPN) {
-                        Label("Connect LocalDevVPN", systemImage: "network")
+                    Button {
+                        isShowingLoopbackVPNSetup = true
+                    } label: {
+                        Label("Set Up Loopback VPN", systemImage: "network")
                     }
                     Link(destination: SettingsLinks.discord) {
                         Label("Discord Support", systemImage: "bubble.left.and.bubble.right")
@@ -219,6 +227,9 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .background(KeyboardTapDismissal())
             .scrollDismissesKeyboard(.interactively)
+        }
+        .sheet(isPresented: $isShowingLoopbackVPNSetup) {
+            LoopbackVPNSetupView()
         }
         .onAppear {
             targetDeviceIPInput = targetDeviceIP
@@ -258,17 +269,17 @@ struct SettingsView: View {
                 do {
                     try PairingFileStore.importFromPicker(url, fileManager: fileManager)
                     isImportingFile = false
-                    pairingImportMessage = ("Imported successfully", false)
-                    startTunnelInBackground()
+                    pairingImportMessage = (String(localized: "Imported successfully"), false)
+                    TunnelManager.shared.restart()
                     schedulePairingStatusDismiss()
                 } catch {
                     isImportingFile = false
-                    pairingImportMessage = ("Import failed: \(error.localizedDescription)", true)
+                    pairingImportMessage = (String(localized: "Import failed: \(error.localizedDescription)"), true)
                     schedulePairingStatusDismiss()
                 }
             case .failure(let error):
                 isImportingFile = false
-                pairingImportMessage = ("Import failed: \(error.localizedDescription)", true)
+                pairingImportMessage = (String(localized: "Import failed: \(error.localizedDescription)"), true)
                 schedulePairingStatusDismiss()
             }
         }
@@ -302,40 +313,7 @@ struct SettingsView: View {
         return "Version \(appVersion) • iOS \(UIDevice.current.systemVersion) • \(txmLabel)"
     }
 
-    private func handleAudioKeepAliveChange(_ enabled: Bool) {
-        if !enabled, !keepAliveLocation {
-            keepAliveLocation = true
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
-    }
-
-    private func handleLocationKeepAliveChange(_ enabled: Bool) {
-        if enabled {
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        } else if !keepAliveAudio {
-            keepAliveAudio = true
-        }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
-    }
-
     // MARK: - Business Logic
-
-    private func connectLocalDevVPN() {
-        let callbackScheme = ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
-            ? "livecontainer"
-            : "stikdebug"
-        guard let url = URL(string: "localdevvpn://enable?scheme=\(callbackScheme)") else { return }
-        UIApplication.shared.open(url, options: [:]) { opened in
-            if !opened {
-                DispatchQueue.main.async {
-                    UIApplication.shared.open(SettingsLinks.localDevVPN)
-                }
-            }
-        }
-    }
 
     private func openAppFolder() {
         guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
@@ -351,7 +329,7 @@ struct SettingsView: View {
             await MainActor.run {
                 isRedownloadingDDI = true
                 ddiDownloadProgress = 0
-                ddiStatusMessage = "Preparing download…"
+                ddiStatusMessage = String(localized: "Preparing download…")
                 ddiResultMessage = nil
             }
             do {
@@ -363,12 +341,12 @@ struct SettingsView: View {
                 }
                 await MainActor.run {
                     isRedownloadingDDI = false
-                    ddiResultMessage = ("DDI files refreshed successfully.", false)
+                    ddiResultMessage = (String(localized: "DDI files refreshed successfully."), false)
                 }
             } catch {
                 await MainActor.run {
                     isRedownloadingDDI = false
-                    ddiResultMessage = ("Failed to redownload DDI files: \(error.localizedDescription)", true)
+                    ddiResultMessage = (String(localized: "Failed to redownload DDI files: \(error.localizedDescription)"), true)
                 }
             }
         }
@@ -438,6 +416,42 @@ private struct KeyboardTapDismissal: UIViewRepresentable {
 
         @objc private func dismissKeyboard() {
             window?.endEditing(true)
+        }
+    }
+}
+
+struct LoopbackVPNSetupView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    private let appStoreURL = URL(string: "https://apps.apple.com/app/clash-mi/id6744321968")!
+    private let profileURL = URL(string: "clashmi://install-config?url=https%3A%2F%2Fraw.githubusercontent.com%2FStikDebug%2FStikDebug%2Frefs%2Fheads%2Fmain%2Floopback.yaml&name=loopback.yaml")!
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Link(destination: appStoreURL) {
+                        Label("Download Clash Mi", systemImage: "arrow.down.app")
+                    }
+                    Button {
+                        KeepAliveLiveActivity.openVPN(profileURL, work: .vpnSetup) {
+                            openURL(appStoreURL)
+                        }
+                    } label: {
+                        Label("Import Loopback Profile", systemImage: "square.and.arrow.down")
+                    }
+                } footer: {
+                    Text("Import the profile once. In Clash Mi, select loopback.yaml and turn on the VPN, then return to StikDebug.")
+                }
+            }
+            .navigationTitle("Loopback VPN Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
     }
 }

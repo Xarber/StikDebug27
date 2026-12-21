@@ -5,127 +5,61 @@
 
 import Foundation
 import Combine
-import idevice
 
 final class MountingProgress: ObservableObject {
     static let shared = MountingProgress()
 
-    @Published private(set) var mountingThread: Thread?
-    @Published private(set) var coolisMounted: Bool = false
+    @Published private(set) var isMounting = false
+    @Published private var mountedConnectionID: UUID?
 
-    private let mountCheckLock = NSLock()
-    private var mountCheckInProgress = false
-    private let mountLock = NSLock()
-    private var mountInProgress = false
+    var coolisMounted: Bool {
+        TunnelManager.shared.isConnected && mountedConnectionID != nil &&
+            mountedConnectionID == TunnelManager.shared.connectionID
+    }
 
     private init() {}
 
     func resetForTargetChange() {
-        coolisMounted = false
-    }
-
-    func checkforMounted() {
-        guard TunnelManager.shared.isConnected else { return }
-
-        mountCheckLock.lock()
-        guard !mountCheckInProgress else {
-            mountCheckLock.unlock()
-            return
-        }
-        mountCheckInProgress = true
-        mountCheckLock.unlock()
-
-        DispatchQueue.global(qos: .utility).async {
-            let status = checkMountStatus()
-
-            self.mountCheckLock.lock()
-            self.mountCheckInProgress = false
-            self.mountCheckLock.unlock()
-
-            DispatchQueue.main.async {
-                if status != .unreachable {
-                    self.coolisMounted = status == .mounted
-                }
-            }
-        }
+        mountedConnectionID = nil
     }
 
     func pubMount() {
-        guard TunnelManager.shared.isConnected, DeveloperDiskImageService.filesAreReady else { return }
+        let tunnel = TunnelManager.shared
+        guard !isMounting, tunnel.isConnected,
+              let configuration = tunnel.connectedConfiguration,
+              let connectionID = tunnel.connectionID, mountedConnectionID != connectionID else { return }
 
-        mountLock.lock()
-        guard !mountInProgress else {
-            mountLock.unlock()
-            return
-        }
-        mountInProgress = true
-        mountLock.unlock()
-
-        let thread = Thread { [weak self] in
-            self?.mount()
-        }
-        thread.qualityOfService = .background
-        thread.name = "mounting"
-        DispatchQueue.main.async {
-            self.mountingThread = thread
-        }
-        thread.start()
-    }
-
-    private func mount() {
-        switch checkMountStatus() {
-        case .mounted:
-            finishMount {
-                self.coolisMounted = true
+        isMounting = true
+        Task.detached(priority: .utility) {
+            let result: Result<Void, Error>
+            do {
+                try await prepareDeveloperDiskImage(for: configuration, connectionID: connectionID)
+                result = .success(())
+            } catch {
+                result = .failure(error)
             }
-            return
-        case .unreachable:
-            finishMount()
-            return
-        case .notMounted:
-            break
-        }
+            await MainActor.run {
+                self.isMounting = false
+                guard tunnel.isConnected, tunnel.connectionID == connectionID else {
+                    self.pubMount()
+                    return
+                }
 
-        guard isPairing() else {
-            finishMount()
-            return
-        }
-
-        let mountError = mountDeveloperDiskImage(from: DeveloperDiskImageService.directoryURL.path)
-        let mounted = mountError == nil || checkMountStatus() == .mounted
-        finishMount {
-            if mounted {
-                self.coolisMounted = true
-                self.checkforMounted()
-            } else if let mountError {
-                LogManager.shared.addErrorLog("Failed to mount DDI: \(mountError)")
-                showAlert(title: "DDI Mount Failed", message: mountError, showOk: true, showTryAgain: true) { shouldTryAgain in
-                    if shouldTryAgain {
-                        self.pubMount()
+                switch result {
+                case .success:
+                    self.mountedConnectionID = connectionID
+                case .failure(is CancellationError):
+                    break
+                case .failure(let error):
+                    let message = error.localizedDescription
+                    LogManager.shared.addErrorLog("Failed to mount DDI: \(message)")
+                    showAlert(title: "DDI Mount Failed".localized, message: message, showOk: true, showTryAgain: true) { shouldTryAgain in
+                        if shouldTryAgain {
+                            self.pubMount()
+                        }
                     }
                 }
             }
         }
     }
-
-    private func finishMount(_ completion: @escaping () -> Void = {}) {
-        DispatchQueue.main.async {
-            self.mountingThread = nil
-            self.mountLock.lock()
-            self.mountInProgress = false
-            self.mountLock.unlock()
-            completion()
-        }
-    }
-}
-
-func isPairing() -> Bool {
-    let pairingPath = DeviceConnectionContext.current.pairingFileURL.path
-    var pairingFile: RpPairingFileHandle?
-    let error = rp_pairing_file_read(pairingPath, &pairingFile)
-    if error != nil {
-        return false
-    }
-    rp_pairing_file_free(pairingFile)
-    return true
 }

@@ -14,14 +14,12 @@ struct StikDebugApp: App {
 
     init() {
         AppBootstrapper.configure()
+        KeepAliveLiveActivity.endActiveSessions()
     }
 
     var body: some Scene {
         WindowGroup {
             MainTabView()
-                .task {
-                    await downloadMissingDeveloperDiskImageFiles()
-                }
                 .onChange(of: scenePhase) { _, newPhase in
                     handleScenePhaseChange(newPhase)
                 }
@@ -33,27 +31,19 @@ struct StikDebugApp: App {
         case .background:
             shouldAttemptTunnelReconnect = true
         case .active:
-            if shouldAttemptTunnelReconnect {
+            KeepAliveLiveActivity.endVPNHandoff()
+            if KeepAliveMethod.current == .liveActivities, !KeepAliveLiveActivity.isAvailable {
+                KeepAliveMethod.select(.silentAudio)
+            }
+            let pairingFileRemoved = TunnelManager.shared.isConnected &&
+                !FileManager.default.fileExists(atPath: PairingFileStore.url.path)
+            let shouldRefreshConnection = shouldAttemptTunnelReconnect
+            if shouldRefreshConnection || pairingFileRemoved {
                 shouldAttemptTunnelReconnect = false
-                startTunnelInBackground(showErrorUI: false)
+                startTunnelInBackground(showErrorUI: false, reconnect: shouldRefreshConnection)
             }
         default:
             break
-        }
-    }
-
-    private func downloadMissingDeveloperDiskImageFiles() async {
-        do {
-            try await DeveloperDiskImageService.shared.downloadMissingFiles()
-            MountingProgress.shared.pubMount()
-        } catch {
-            await MainActor.run {
-                showAlert(
-                    title: "An Error has Occurred",
-                    message: "[Download DDI Error]: \(error.localizedDescription)",
-                    showOk: true
-                )
-            }
         }
     }
 }

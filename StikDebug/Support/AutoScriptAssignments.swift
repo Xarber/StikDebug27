@@ -13,9 +13,10 @@ extension ScriptStore {
         AutoScriptAssignment(
             appNames: [
                 "Amethyst",
+                "Andarium",
                 "MeloNX",
                 "XeniOS",
-                "MeloCafé",
+                "MeloCafe",
                 "Manic EMU",
                 "DukeX",
                 "TachyonU",
@@ -24,7 +25,10 @@ extension ScriptStore {
                 "Applesauce",
                 "RPCS3",
                 "AetherPS4",
-                "Husk"
+                "Husk",
+                "Utsuro",
+                "Henge",
+                "Swipterm"
             ],
             resource: ScriptResource(resourceName: "universal", fileName: "universal.js")
         ),

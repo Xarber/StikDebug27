@@ -137,6 +137,8 @@ jobs:
       - name: Create IPA
         run: |
           sh .github/build_github.sh
+          unzip -tq "$scheme.ipa"
+          test -f "Payload/$scheme.app/PlugIns/KeepAliveWidget.appex/Info.plist"
 
       - name: Get IPA version
         id: version
@@ -197,6 +199,7 @@ jobs:
           name: ${{ steps.release.outputs.name }}
           draft: false
           prerelease: ${{ steps.release.outputs.prerelease }}
+          make_latest: ${{ steps.release.outputs.nightly == 'false' }}
           overwrite_files: true
           body_path: RELEASE_NOTES.md
           files: |

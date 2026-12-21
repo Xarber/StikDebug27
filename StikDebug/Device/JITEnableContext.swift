@@ -12,7 +12,6 @@ import Network
 
 final class RemotePairingPortResolver {
     static let fallback: UInt16 = 49152
-    private static let overrideKey = "TunnelRemotePairingPort"
     private static let stateLock = NSLock()
     private static var selectedEndpoint = "Not attempted yet"
 
@@ -40,8 +39,9 @@ final class RemotePairingPortResolver {
     private var resolvedPort: UInt16?
     private var finished = false
 
-    static func resolve(targetIPAddress: String = DeviceConnectionContext.targetIPAddress, timeout: TimeInterval = 5) -> UInt16 {
-        let override = (UserDefaults.standard.string(forKey: overrideKey) ?? "")
+    static func resolve(targetIPAddress: String = DeviceConnectionContext.targetIPAddress,
+                        portOverride: String? = nil, timeout: TimeInterval = 5) -> UInt16 {
+        let override = portOverride ?? (UserDefaults.standard.string(forKey: UserDefaults.Keys.remotePairingPort) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !override.isEmpty, let port = UInt16(override), port != 0 {
             record(targetIPAddress: targetIPAddress, port: port, source: "Manual")
@@ -51,12 +51,24 @@ final class RemotePairingPortResolver {
             NSLog("[StikDebug] Ignoring invalid manual Remote Pairing port: %@", override)
         }
 
-        let result = discover(timeout: timeout)
+        let result = discover(targetIPAddress: targetIPAddress, timeout: timeout)
         record(targetIPAddress: targetIPAddress, port: result.port, source: result.source)
         return result.port
     }
 
-    static func discover(timeout: TimeInterval = 5) -> (port: UInt16, source: String) {
+    static func discover(targetIPAddress: String = DeviceConnectionContext.targetIPAddress, timeout: TimeInterval = 5) -> (port: UInt16, source: String) {
+        if targetIPAddress != DeviceConnectionContext.defaultTargetIPAddress {
+            var peer = sockaddr_in()
+            peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            peer.sin_family = UInt8(AF_INET)
+            guard targetIPAddress.withCString({ inet_pton(AF_INET, $0, &peer.sin_addr) }) == 1 else { return (fallback, "Fallback") }
+            let address = withUnsafeBytes(of: &peer) { Data($0) }
+            guard let resolved = try? PairedDeviceDiscovery(address: address).resolve(timeout: timeout),
+                  resolved.count == MemoryLayout<sockaddr_in>.size else { return (fallback, "Fallback") }
+            withUnsafeMutableBytes(of: &peer) { _ = resolved.copyBytes(to: $0) }
+            let port = UInt16(bigEndian: peer.sin_port)
+            return port == 0 ? (fallback, "Fallback") : (port, "Bonjour")
+        }
         let worker = RemotePairingPortResolver()
         worker.discoveryQueue.async {
             worker.startDiscovery()
@@ -217,10 +229,21 @@ final class PairedDeviceDiscovery: NSObject, NetServiceBrowserDelegate, NetServi
 }
 
 typealias LogFunc = (String?) -> Void
-typealias DebugAppCallback = (_ pid: Int32, _ debugProxy: OpaquePointer?, _ remoteServer: OpaquePointer?, _ semaphore: DispatchSemaphore) -> Void
+typealias DebugAppCallback = (_ pid: Int32, _ debugProxy: OpaquePointer?, _ remoteServer: OpaquePointer?, _ semaphore: DispatchSemaphore) -> Bool
 typealias SyslogLineHandler = (String) -> Void
 typealias SyslogErrorHandler = (NSError?) -> Void
 
+enum DebugSessionFailure: LocalizedError, Equatable {
+    case attach
+    case detach
+
+    var errorDescription: String? {
+        switch self {
+        case .attach: return String(localized: "The debugger could not confirm attachment to the app.")
+        case .detach: return String(localized: "The debugger could not confirm that it detached from the app.")
+        }
+    }
+}
 final class JITEnableContext {
     static let shared = JITEnableContext()
     private let fixedTarget: DeviceConnectionSnapshot?
@@ -259,7 +282,6 @@ final class JITEnableContext {
     private struct TunnelHandles {
         var adapter: OpaquePointer?
         var handshake: OpaquePointer?
-        var targetID: String?
 
         mutating func free() {
             if let handshake {
@@ -270,13 +292,11 @@ final class JITEnableContext {
                 adapter_free(adapter)
                 self.adapter = nil
             }
-            targetID = nil
         }
     }
 
     private var adapter: OpaquePointer?
     private var handshake: OpaquePointer?
-    private var connectedTargetID: String?
 
     private let deviceConditionLock = NSLock()
     private var deviceConditionRemoteServer: OpaquePointer?
@@ -284,9 +304,20 @@ final class JITEnableContext {
     private var deviceConditionTargetID: String?
 
     private let tunnelLock = NSLock()
-    private var tunnelConnecting = false
-    private var tunnelSemaphore: DispatchSemaphore?
-    private var lastTunnelError: NSError?
+    private var tunnelAttempt: TunnelAttempt?
+    private var tunnelConfiguration: DeviceConnectionContext.Configuration?
+    private var connectedDeveloperDiskImage: DeveloperDiskImage?
+
+    private final class TunnelAttempt {
+        let configuration: DeviceConnectionContext.Configuration
+        let completion = DispatchGroup()
+        var error: Error?
+
+        init(configuration: DeviceConnectionContext.Configuration) {
+            self.configuration = configuration
+            completion.enter()
+        }
+    }
 
     private let syslogQueue = DispatchQueue(label: "com.stik.syslogrelay.queue")
     private var syslogStreaming = false
@@ -369,9 +400,8 @@ final class JITEnableContext {
     }
 
     private func getPairingFile(at pairingFileURL: URL) throws -> OpaquePointer {
-
         guard FileManager.default.fileExists(atPath: pairingFileURL.path) else {
-            throw makeError("Pairing file not found!", code: -17)
+            throw makeError("Pairing file not found.", code: -17)
         }
 
         var pairingFile: OpaquePointer?
@@ -390,116 +420,186 @@ final class JITEnableContext {
         return pairingFile
     }
 
-    private func createTunnel(hostname: String, target placement: PairingPlacementTarget? = nil) throws -> TunnelHandles {
-        let target = fixedTarget ?? DeviceConnectionContext.current
-        let pairingFile = try getPairingFile(at: placement?.pairingFileURL ?? target.pairingFileURL)
+    private var currentConfiguration: DeviceConnectionContext.Configuration {
+        .init(target: fixedTarget ?? DeviceConnectionContext.current)
+    }
+
+    private func createTunnel(hostname: String, target placement: PairingPlacementTarget? = nil,
+                              configuration: DeviceConnectionContext.Configuration) throws -> TunnelHandles {
+        let target = configuration.target
+        let deviceIP = placement.flatMap { PairedDeviceDiscovery.numericHost($0.address) }
+            ?? configuration.targetIPAddress
+        guard placement != nil || !target.isStikServer else {
+            throw makeError("StikServer targets use the server connection.", code: -18)
+        }
+
+        let pairingFile: OpaquePointer
+        do {
+            pairingFile = try getPairingFile(at: placement?.pairingFileURL ?? configuration.pairingFileURL)
+        } catch {
+            throw ConnectionDiagnostics.annotate(error as NSError, stage: .pairingFile, targetIP: deviceIP)
+        }
         defer { rp_pairing_file_free(pairingFile) }
-        let addresses = try placement.map { [try PairedDeviceDiscovery(address: $0.address).resolve()] }
-            ?? target.resolvedTunnelAddresses()
+
+        let addresses: [Data]
+        var remotePairingPort: UInt16?
+        if let placement {
+            addresses = [try PairedDeviceDiscovery(address: placement.address).resolve()]
+        } else if target.isRemote {
+            addresses = target.addresses
+        } else {
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            guard deviceIP.withCString({ inet_pton(AF_INET, $0, &address.sin_addr) }) == 1 else {
+                throw ConnectionDiagnostics.annotate(
+                    makeError("Failed to parse target IP address.", code: -18), stage: .targetAddress, targetIP: deviceIP
+                )
+            }
+            let port = RemotePairingPortResolver.resolve(targetIPAddress: deviceIP, portOverride: configuration.portOverride)
+            remotePairingPort = port
+            address.sin_port = port.bigEndian
+            addresses = [withUnsafeBytes(of: address) { Data($0) }]
+        }
 
         var lastError: NSError?
         for address in addresses {
+            var socketAddress = sockaddr_storage()
+            guard address.count >= MemoryLayout<sockaddr>.size,
+                  address.count <= MemoryLayout<sockaddr_storage>.size else { continue }
+            withUnsafeMutableBytes(of: &socketAddress) { _ = address.copyBytes(to: $0) }
             var tunnel = TunnelHandles()
-            let ffiError = address.withUnsafeBytes { buffer -> UnsafeMutablePointer<IdeviceFfiError>? in
-                guard let baseAddress = buffer.baseAddress else { return nil }
-                return (placement?.hostname ?? hostname).withCString { hostname in
-                    tunnel_create_rppairing(
-                        baseAddress.assumingMemoryBound(to: sockaddr.self),
-                        socklen_t(buffer.count),
-                        hostname,
-                        pairingFile,
-                        nil,
-                        nil,
-                        &tunnel.adapter,
-                        &tunnel.handshake
-                    )
+            let ffiError = (placement?.hostname ?? hostname).withCString { hostname in
+                withUnsafePointer(to: &socketAddress) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        tunnel_create_rppairing(
+                            $0, socklen_t(address.count), hostname, pairingFile, nil, nil,
+                            &tunnel.adapter, &tunnel.handshake
+                        )
+                    }
                 }
             }
 
             if let ffiError {
                 lastError = error(from: ffiError, fallback: "Failed to connect to \(target.displayName)")
-                tunnel.free()
-                continue
-            }
-            if tunnel.adapter != nil, tunnel.handshake != nil {
-                tunnel.targetID = target.id
+            } else if tunnel.adapter != nil, tunnel.handshake != nil {
                 return tunnel
             }
             tunnel.free()
         }
-        throw lastError ?? makeError("No reachable address was found for \(target.displayName)", code: -18)
+
+        throw ConnectionDiagnostics.annotate(
+            lastError ?? makeError("No reachable address was found for \(target.displayName)", code: -18),
+            stage: .tunnel, targetIP: deviceIP, port: remotePairingPort
+        )
     }
 
-    func startTunnel() throws {
+    private func openLocalTunnel(hostname: String, configuration: DeviceConnectionContext.Configuration) throws -> TunnelHandles {
+        var retries = 0
+        while true {
+            guard configuration == currentConfiguration else { throw CancellationError() }
+            var tunnel: TunnelHandles
+            do {
+                tunnel = try createTunnel(hostname: hostname, configuration: configuration)
+            } catch {
+                guard !configuration.target.isRemote, let delay = ConnectionDiagnostics.loopbackRetryDelay(
+                    for: error as NSError, targetIP: configuration.targetIPAddress, retries: retries
+                ) else { throw error }
+                retries += 1
+                Thread.sleep(forTimeInterval: delay)
+                continue
+            }
+            guard configuration == currentConfiguration else {
+                tunnel.free()
+                throw CancellationError()
+            }
+            return tunnel
+        }
+    }
+
+    func startTunnel(configuration: DeviceConnectionContext.Configuration? = nil) throws {
+        let configuration = configuration ?? currentConfiguration
+        let deadline = DispatchTime.now() + .seconds(20)
         tunnelLock.lock()
-        if tunnelConnecting {
-            let waitSemaphore = tunnelSemaphore
+        while let pending = tunnelAttempt {
             tunnelLock.unlock()
-
-            if let waitSemaphore {
-                guard waitSemaphore.wait(timeout: .now() + .seconds(15)) == .success else {
-                    throw makeError("Timed out waiting for the tunnel connection", code: -19)
-                }
-                waitSemaphore.signal()
+            guard pending.completion.wait(timeout: deadline) == .success else {
+                throw makeError("Timed out waiting for the tunnel connection", code: -19)
             }
-
-            if let lastTunnelError {
-                throw lastTunnelError
+            if pending.configuration == configuration {
+                if let error = pending.error { throw error }
+                return
             }
-            return
+            tunnelLock.lock()
         }
 
-        tunnelConnecting = true
-        let completionSemaphore = DispatchSemaphore(value: 0)
-        tunnelSemaphore = completionSemaphore
+        let attempt = TunnelAttempt(configuration: configuration)
+        tunnelAttempt = attempt
         tunnelLock.unlock()
-
-        var newAdapter: OpaquePointer?
-        var newHandshake: OpaquePointer?
-        var newTargetID: String?
-        var finalError: NSError?
 
         defer {
             tunnelLock.lock()
-            tunnelConnecting = false
-            tunnelSemaphore = nil
-            lastTunnelError = finalError
+            tunnelAttempt = nil
             tunnelLock.unlock()
-            completionSemaphore.signal()
+            attempt.completion.leave()
         }
 
         do {
-            var newTunnel = try createTunnel(hostname: "StikDebug")
-            let expectedTarget = fixedTarget ?? DeviceConnectionContext.current
-            if newTunnel.targetID != expectedTarget.id {
-                newTunnel.free()
-                newTunnel = try createTunnel(hostname: "StikDebug")
+            var tunnel = try openLocalTunnel(hostname: "StikDebug", configuration: configuration)
+            releaseDeviceConditionSession()
+            tunnelLock.lock()
+            guard configuration == currentConfiguration else {
+                tunnelLock.unlock()
+                tunnel.free()
+                throw CancellationError()
             }
-            newAdapter = newTunnel.adapter
-            newHandshake = newTunnel.handshake
-            newTargetID = newTunnel.targetID
-        } catch let tunnelError as NSError {
-            finalError = tunnelError
-            throw tunnelError
+            if let handshake { rsd_handshake_free(handshake) }
+            if let adapter { adapter_free(adapter) }
+            adapter = tunnel.adapter
+            handshake = tunnel.handshake
+            tunnelConfiguration = configuration
+            connectedDeveloperDiskImage = nil
+            tunnelLock.unlock()
+        } catch {
+            attempt.error = error
+            throw error
         }
-
-        releaseDeviceConditionSession()
-        if let handshake {
-            rsd_handshake_free(handshake)
-        }
-        if let adapter {
-            adapter_free(adapter)
-        }
-
-        adapter = newAdapter
-        handshake = newHandshake
-        connectedTargetID = newTargetID
     }
 
     func ensureTunnel() throws {
-        let expectedTarget = fixedTarget ?? DeviceConnectionContext.current
-        if adapter == nil || handshake == nil || connectedTargetID != expectedTarget.id {
-            try startTunnel()
+        let configuration = currentConfiguration
+        tunnelLock.lock()
+        let canReuseTunnel = tunnelConfiguration == configuration && adapter != nil && handshake != nil
+        tunnelLock.unlock()
+        if !canReuseTunnel {
+            try startTunnel(configuration: configuration)
+        }
+    }
+
+    func withConnectedTunnel<T>(
+        configuration: DeviceConnectionContext.Configuration,
+        _ body: (OpaquePointer, OpaquePointer) throws -> T
+    ) throws -> T {
+        tunnelLock.lock()
+        defer { tunnelLock.unlock() }
+
+        guard tunnelConfiguration == configuration, let adapter, let handshake else {
+            throw CancellationError()
+        }
+        return try body(adapter, handshake)
+    }
+
+    func cachedDeveloperDiskImage(
+        for configuration: DeviceConnectionContext.Configuration,
+        resolve: (OpaquePointer, OpaquePointer) throws -> DeveloperDiskImage
+    ) throws -> DeveloperDiskImage {
+        try withConnectedTunnel(configuration: configuration) { adapter, handshake in
+            if let connectedDeveloperDiskImage {
+                return connectedDeveloperDiskImage
+            }
+            let image = try resolve(adapter, handshake)
+            connectedDeveloperDiskImage = image
+            return image
         }
     }
 
@@ -517,8 +617,8 @@ final class JITEnableContext {
             adapter_free(adapter)
             self.adapter = nil
         }
-        connectedTargetID = nil
-        lastTunnelError = nil
+        tunnelConfiguration = nil
+        connectedDeveloperDiskImage = nil
     }
 
     func withPersistentDeviceConditionClient<T>(
@@ -589,9 +689,12 @@ final class JITEnableContext {
     func withFreshDebugTunnel<T>(
         hostname: String,
         target: PairingPlacementTarget? = nil,
+        configuration: DeviceConnectionContext.Configuration? = nil,
         _ body: (OpaquePointer, OpaquePointer) throws -> T
     ) throws -> T {
-        var tunnel = try createTunnel(hostname: hostname, target: target)
+        let configuration = configuration ?? currentConfiguration
+        var tunnel = try target.map { try createTunnel(hostname: hostname, target: $0, configuration: configuration) }
+            ?? openLocalTunnel(hostname: hostname, configuration: configuration)
         defer { tunnel.free() }
 
         guard let adapter = tunnel.adapter, let handshake = tunnel.handshake else {
@@ -755,9 +858,10 @@ final class JITEnableContext {
     }
 
     private func withConnectedDebugSession<T>(
+        configuration: DeviceConnectionContext.Configuration,
         _ body: (OpaquePointer, OpaquePointer) throws -> T
     ) throws -> T {
-        try withFreshDebugTunnel(hostname: "StikDebugDebug") { adapter, handshake in
+        try withFreshDebugTunnel(hostname: "StikDebugDebug", configuration: configuration) { adapter, handshake in
             var session = try connectDebugSession(adapter: adapter, handshake: handshake)
             defer { session.free() }
 
@@ -805,7 +909,8 @@ final class JITEnableContext {
         return try body(processControl)
     }
 
-    private func connectHeartbeatKeepAlive(logger: LogFunc?) throws -> DebugHeartbeatKeepAlive {
+    private func connectHeartbeatKeepAlive(configuration: DeviceConnectionContext.Configuration,
+                                           logger: LogFunc?) throws -> DebugHeartbeatKeepAlive {
         return DebugHeartbeatKeepAlive(
             logger: logger,
             makeClient: { [weak self] in
@@ -817,7 +922,7 @@ final class JITEnableContext {
                     )
                 }
 
-                var tunnel = try self.createTunnel(hostname: "StikDebugHeartbeat")
+                var tunnel = try self.openLocalTunnel(hostname: "StikDebugHeartbeat", configuration: configuration)
                 guard let adapter = tunnel.adapter, let handshake = tunnel.handshake else {
                     tunnel.free()
                     throw self.makeError("Tunnel is not connected")
@@ -876,9 +981,10 @@ final class JITEnableContext {
         pid: Int32,
         debugProxy: OpaquePointer,
         remoteServer: OpaquePointer,
+        configuration: DeviceConnectionContext.Configuration,
         logger: LogFunc?,
         callback: DebugAppCallback?
-    ) {
+    ) throws {
         debug_proxy_send_ack(debugProxy)
         debug_proxy_send_ack(debugProxy)
 
@@ -894,7 +1000,7 @@ final class JITEnableContext {
         if let callback {
             let keepAlive: DebugHeartbeatKeepAlive?
             do {
-                let heartbeat = try connectHeartbeatKeepAlive(logger: logger)
+                let heartbeat = try connectHeartbeatKeepAlive(configuration: configuration, logger: logger)
                 try heartbeat.start()
                 keepAlive = heartbeat
                 emitLog("Debug heartbeat keepalive started", logger: logger)
@@ -910,8 +1016,9 @@ final class JITEnableContext {
             }
 
             let semaphore = DispatchSemaphore(value: 0)
-            callback(pid, debugProxy, remoteServer, semaphore)
+            let didConfirmDetach = callback(pid, debugProxy, remoteServer, semaphore)
             semaphore.wait()
+            if didConfirmDetach { return }
 
             var breakByte: UInt8 = 0x03
             if let ffiError = debug_proxy_send_raw(debugProxy, &breakByte, 1) {
@@ -921,25 +1028,36 @@ final class JITEnableContext {
         } else {
             let attachCommand = "vAttach;\(String(UInt32(pid), radix: 16))"
             do {
-                let response = try sendDebugCommand(attachCommand, debugProxy: debugProxy) ?? "<nil>"
-                emitLog("Attach response: \(response)", logger: logger)
+                let response = try sendDebugCommand(attachCommand, debugProxy: debugProxy)
+                emitLog("Attach response: \(response ?? "<nil>")", logger: logger)
+                guard Self.isConfirmedDebugAttach(response) else { throw DebugSessionFailure.attach }
             } catch {
                 emitLog(error.localizedDescription, logger: logger)
+                throw DebugSessionFailure.attach
             }
         }
 
         do {
             let response = try sendDebugCommand("D", debugProxy: debugProxy)
-            if let response {
-                emitLog("Detach response: \(response)", logger: logger)
-            }
+            emitLog("Detach response: \(response ?? "<nil>")", logger: logger)
+            guard response == "OK" else { throw DebugSessionFailure.detach }
         } catch {
             emitLog(error.localizedDescription, logger: logger)
+            throw DebugSessionFailure.detach
         }
     }
 
-    func debugApp(withBundleID bundleID: String, logger: LogFunc?, jsCallback: DebugAppCallback?) -> Bool {
-        runDebugSession(logger: logger, callback: jsCallback) { remoteServer in
+    static func isConfirmedDebugAttach(_ response: String?) -> Bool {
+        guard let response else { return false }
+        if response == "OK" { return true }
+        guard let kind = response.first, kind == "S" || kind == "T" else { return false }
+        let signal = response.dropFirst().prefix(2)
+        return signal.count == 2 && UInt8(signal, radix: 16) != nil
+    }
+
+    func debugApp(withBundleID bundleID: String, configuration: DeviceConnectionContext.Configuration = .init(),
+                  logger: LogFunc?, jsCallback: DebugAppCallback?) throws {
+        try runDebugSession(configuration: configuration, logger: logger, callback: jsCallback) { remoteServer in
             try withProcessControl(remoteServer: remoteServer) { processControl in
                 var pid: UInt64 = 0
                 let ffiError = bundleID.withCString { bundleID in
@@ -952,13 +1070,17 @@ final class JITEnableContext {
                     throw error(from: ffiError, fallback: "Failed to launch app")
                 }
 
-                return Int32(pid)
+                guard let targetPID = Int32(exactly: pid), targetPID > 0 else {
+                    throw makeError("The device did not return a valid process ID.")
+                }
+                return targetPID
             }
         }
     }
 
-    func debugApp(withPID pid: Int32, logger: LogFunc?, jsCallback: DebugAppCallback?) -> Bool {
-        runDebugSession(logger: logger, callback: jsCallback) { _ in pid }
+    func debugApp(withPID pid: Int32, configuration: DeviceConnectionContext.Configuration = .init(),
+                  logger: LogFunc?, jsCallback: DebugAppCallback?) throws {
+        try runDebugSession(configuration: configuration, logger: logger, callback: jsCallback) { _ in pid }
     }
 
     func launchAppWithoutDebug(_ bundleID: String, logger: LogFunc?) -> Bool {
@@ -1111,28 +1233,23 @@ final class JITEnableContext {
     }
 
     private func runDebugSession(
+        configuration: DeviceConnectionContext.Configuration,
         logger: LogFunc?,
         callback: DebugAppCallback?,
         pidProvider: (OpaquePointer) throws -> Int32
-    ) -> Bool {
-        do {
-            try withConnectedDebugSession { remoteServer, debugProxy in
-                let pid = try pidProvider(remoteServer)
-                runDebugServerCommand(
-                    pid: pid,
-                    debugProxy: debugProxy,
-                    remoteServer: remoteServer,
-                    logger: logger,
-                    callback: callback
-                )
-            }
-
-            emitLog("Debug session completed", logger: logger)
-            return true
-        } catch {
-            emitLog(error.localizedDescription, logger: logger)
-            return false
+    ) throws {
+        try withConnectedDebugSession(configuration: configuration) { remoteServer, debugProxy in
+            let pid = try pidProvider(remoteServer)
+            try runDebugServerCommand(
+                pid: pid,
+                debugProxy: debugProxy,
+                remoteServer: remoteServer,
+                configuration: configuration,
+                logger: logger,
+                callback: callback
+            )
         }
+        emitLog("Debugger detach confirmed", logger: logger)
     }
 
     private func handleSyslogFailure(_ error: NSError) {
